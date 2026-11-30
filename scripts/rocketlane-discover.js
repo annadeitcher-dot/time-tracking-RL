@@ -87,7 +87,7 @@ async function getAllPages(path) {
   let pageToken;
   do {
     const sep = path.includes('?') ? '&' : '?';
-    const pageParam = pageToken ? `${sep}pageToken=${pageToken}` : '';
+    const pageParam = pageToken ? `${sep}pageToken=${encodeURIComponent(pageToken)}` : '';
     const page = await get(`${path}${pageParam}`);
     results = results.concat(page.data || []);
     pageToken = page.pagination?.hasMore ? page.pagination.nextPageToken : undefined;
@@ -263,6 +263,12 @@ async function main() {
     const weekFlags = [];
     let missingCount = 0;
     let unresolvedRejectionCount = 0;
+    // Consecutive MISSING weeks ending at the most recent reviewed week. weeksInWindow is
+    // oldest-first, so any week with activity resets this. Escalation keys off this streak,
+    // not the window total, so a person who has since filled in their latest week isn't
+    // reported as having "submitted nothing" because of old gaps.
+    let trailingMissingWeeks = [];
+    const rejectedWeeks = [];
 
     for (const wk of weeksInWindow) {
       if (hireMonday && wk < hireMonday) continue; // week before they joined
@@ -278,9 +284,11 @@ async function main() {
       if (weekEntries.length === 0) {
         category = 'MISSING';
         missingCount++;
+        trailingMissingWeeks.push(wk);
       } else if (pending.length === 0 && rejected.length > 0) {
         category = 'REJECTED_NOT_RESUBMITTED';
         unresolvedRejectionCount++;
+        rejectedWeeks.push(wk);
       } else if (pending.length === 0) {
         const draftMinutes = weekEntries.reduce((s, e) => s + (e.minutes || 0), 0);
         category = draftMinutes < MIN_WEEKLY_MINUTES ? 'INCOMPLETE_NOT_SUBMITTED' : 'clean';
@@ -288,6 +296,8 @@ async function main() {
         evalResult = evaluateWeek(pending, counted, user);
         category = evalResult.decision === 'APPROVE' ? 'clean' : 'OUTSTANDING';
       }
+
+      if (category !== 'MISSING') trailingMissingWeeks = [];
 
       if (category !== 'clean') {
         weekFlags.push({ week: wk, category, reasons: evalResult?.reasons || [] });
@@ -302,7 +312,9 @@ async function main() {
       }
     }
 
-    const escalate = missingCount >= ESCALATE_AFTER || unresolvedRejectionCount >= ESCALATE_AFTER;
+    // Missing: only a current streak counts. Rejected-not-resubmitted: still unresolved
+    // regardless of later weeks, so the window total is kept.
+    const escalate = trailingMissingWeeks.length >= ESCALATE_AFTER || unresolvedRejectionCount >= ESCALATE_AFTER;
 
     if (weekFlags.length > 0 || escalate) {
       perUserSummary.push({
@@ -311,6 +323,8 @@ async function main() {
         email: user.email,
         missingCount,
         unresolvedRejectionCount,
+        missingWeeks: trailingMissingWeeks,
+        rejectedWeeks,
         escalate,
         weekFlags,
       });
@@ -326,8 +340,10 @@ async function main() {
     .map(u => ({
       name: u.name,
       email: u.email,
-      missingCount: u.missingCount,
+      missingCount: u.missingWeeks.length, // current consecutive missing weeks
       unresolvedRejectionCount: u.unresolvedRejectionCount,
+      missingWeeks: u.missingWeeks,
+      rejectedWeeks: u.rejectedWeeks,
       managerName: managerByEmail.get((u.email || '').toLowerCase()) || null,
     }));
 
